@@ -1,168 +1,291 @@
-# pmcr: post-cutoff radiology image dataset from PubMed Central
+# pmcr
 
-`pmcr` collects CT, MRI and X-ray figures from **open-access case reports in PubMed Central that were first
-published after a cutoff date** (default 2026-06-01, after the newest evaluated model). It pairs each figure
-with the authors' own words: the caption, the sentences describing it, the diagnosis and the patient history.
-Because the articles are newer than every model, they cannot be in any model's training data.
+`pmcr` is a Python command-line tool for building **self-contained radiology evaluation datasets** from
+open-access case reports in PubMed Central (PMC). By default, it collects CT, MRI, and X-ray figures first
+published on or after a configurable cutoff and pairs each figure with verbatim article text: captions,
+describing sentences, diagnoses, and patient histories.
 
-It is standalone: it writes a self-contained dataset folder that any evaluation harness can read.
+It is intended for reproducible dataset construction and model evaluation, not as a general-purpose web
+scraper. Search uses the official Europe PMC REST API; article and media retrieval uses the PMC Cloud Service.
 
-> This is a temporal hold-out of **public** data, not closed data. Models released after the cutoff may have
-> seen these articles.
+> **Temporal holdout caveat:** the cutoff is a contamination-reduction aid, not a guarantee. This is public
+> data, not closed data, and models released after the cutoff may have seen these articles.
 
-## What the configured LLM does (and doesn't)
+## Features
 
-The configured LLM (local llama-server/Qwen3.6 by default, or Mistral) **only reads and links**:
+- Configurable publication-date, search, license, and image-quality filters
+- Resumable SQLite-backed pipeline with per-stage progress reporting
+- Deterministic caption labels and exact/perceptual-hash deduplication
+- Optional LLM-assisted image filtering, text linking, and distractor generation
+- Verbatim-source checks and provenance for exported answers and references
+- JSONL task files, PNG images, a manifest, a datacard, and provenance metadata
+- Export verification, funnel statistics, retry handling, and an optional review UI
 
-| Stage | LLM output | Used as |
-|---|---|---|
-| `vision` | image type, panel count, arrows, quality | keep/drop + `filter_meta` only |
-| `link` | sentence IDs and phrases | verified verbatim against the XML, otherwise discarded |
-| `generate` | MCQ distractor candidates | options tagged `source: llm` (swap with `--distractors papers`) |
+## Requirements
 
-Every reference, answer, history and diagnosis is article text. Modality, region, plane and MRI sequence
-labels come from deterministic caption rules. `pmcr verify` checks all of this on the exported folder.
+- Python 3.12 or newer
+- [uv](https://docs.astral.sh/uv/)
+- Network access to Europe PMC and the PMC Cloud Service
+- Optionally, an LLM provider for the `vision`, `link`, and `generate` stages
+- Optionally, Gradio for the review UI (`uv sync --group review`)
 
-The vision filter only rejects non-radiology content (photos, histology, charts, ultrasound, PET). It never
-drops an item because it disagrees with the caption about CT vs MRI vs X-ray; that would keep only the images
-Qwen classifies correctly and inflate its score on the modality question.
+Europe PMC search and the PMC Cloud bucket are anonymously accessible. An LLM provider may require an account,
+API key, and payment. An LLM is not needed when vision is skipped and the selected tasks require neither
+linking nor LLM-generated distractors.
 
-Diagnoses: the LLM picks a phrase; code then trims it deterministically to the disease name (cuts context such
-as "… after a fall from a roof", "rare case of …", "(LVP)"), so the answer is still an exact substring of the
-article (`text.diagnosis.phrase`; the full pick is in `phrase_full`). Hedged diagnoses ("suspected",
-"probable", …) are flagged `uncertain` and left out of the MCQ and vignette tasks. MCQ options share one
-casing style so the verbatim answer can't be spotted by its capitalization. Distractors from other papers must
-come from an article with the same body region.
-
-## Setup
+## Quick start
 
 ```bash
-uv sync                    # add --group review for the review UI
-cp .env.example .env       # then configure local llama-server or Mistral
+uv sync
+# Create .env from .env.example if needed, then edit it and config/pipeline.yml.
+uv run pmcr run --limit 10 --out datasets/example
+uv run pmcr verify datasets/example
 ```
 
-On this NixOS machine, if Python fails with `libz.so.1: cannot open shared object file`, run commands with
-`LD_LIBRARY_PATH=$NIX_LD_LIBRARY_PATH` (only needed when LD_LIBRARY_PATH is already set by another app).
+The supplied configuration is a starting point. Choose a cutoff, search window, licenses, tasks, and LLM
+provider appropriate for your project before running a larger build.
 
-### Mistral API instead of local llama-server
+In this command, `--limit 10` means **up to 10 newly discovered candidate articles during search**. It does
+not mean 10 images, 10 final dataset rows, or 10 LLM requests. Each article can contain multiple figures, and
+filtering can remove some or all of them. Later stages also process eligible work already present in the
+selected state database.
 
-Set these values in `.env` (replace the model placeholder with your chosen model):
+For an isolated pilot with separate intermediate state:
+
+```bash
+uv run pmcr --work work-example run --limit 10 --out datasets/example
+```
+
+Without `--out`, the default output is `datasets/pmcr-<cutoff>-<build-date>/`.
+
+## Data licensing and appropriate use
+
+**Open access does not mean public domain.** PMC articles and figures can have different licenses, and an
+open-access article may contain third-party images with separate restrictions. `pmcr` filters metadata license
+codes, but it cannot grant rights or guarantee that every figure is cleared for your intended use.
+
+Before building or redistributing a dataset:
+
+- Read the license and credit information for each article and figure.
+- Check whether your use is commercial, whether adaptations are allowed, and whether share-alike or
+  attribution conditions apply.
+- Be particularly careful with `NC` (noncommercial), `ND` (no derivatives), and `SA` (share-alike) licenses.
+- Use the official Europe PMC and PMC retrieval services and follow their rate limits and terms. Do not
+  systematically scrape the main PMC website.
+- Preserve source attribution and provenance. PMC Cloud also has conditions concerning NLM acknowledgment,
+  trademarks, endorsement, and redistribution of current data.
+
+The supplied license list is not a legal recommendation. A more conservative starting point for projects that
+need permissive commercial reuse is:
+
+```yaml
+licenses: ["CC0", "CC BY"]
+```
+
+Even then, check third-party figure credits. See the [PMC Copyright Notice](https://pmc.ncbi.nlm.nih.gov/about/copyright/),
+[PMC Open Access Subset](https://pmc.ncbi.nlm.nih.gov/tools/openftlist/), and
+[PMC Cloud terms](https://pmc-oa-opendata.s3.amazonaws.com/README.txt). This section is general information,
+not legal advice; consult your institution when necessary.
+
+## Configuration
+
+The main configuration file is `config/pipeline.yml`.
+
+| Setting | Purpose |
+|---|---|
+| `cutoff` | Minimum `first_public` date for included articles |
+| `window_start`, `window_end` | Europe PMC search window; defaults to cutoff through today |
+| `search` | Publication types, text/MeSH terms, journals, extra query, and preprint checks |
+| `licenses` | Allowed PMC metadata license codes, matched case-insensitively |
+| `min_image_side` | Minimum image width and height in pixels |
+| `phash_max_distance` | Perceptual-hash duplicate threshold; `0` means identical hashes only |
+| `http_concurrency` | Maximum concurrent HTTP workers |
+| `llm` | Provider connection, model, timeout, image size, seed, and per-stage settings |
+| `tasks` | Task types to build |
+| `distractors` | `llm`, `papers`, or `mixed` |
+| `seed` | Seed for deterministic sampling and answer-position balancing |
+| `work_dir` | Intermediate database, caches, and reviews; defaults to `work` |
+| `out_dir` | Optional default export directory |
+
+The CLI also accepts `--config`, `--work`, and `--cutoff YYYY-MM-DD` before the command name.
+
+### LLM providers
+
+Environment variables in `.env` override the corresponding LLM configuration values:
+
+| Variable | Meaning |
+|---|---|
+| `LLM_PROVIDER` | `llama` (default) or `mistral` |
+| `LLM_BASE_URL` | OpenAI-compatible `/v1` base URL |
+| `LLM_MODEL` | Model identifier |
+| `LLM_API_KEY` | Generic API key |
+| `LLAMA_API_KEY` | Alternative key name for the `llama` provider |
+| `MISTRAL_API_KEY` | Provider-specific key for `mistral` |
+
+Example for a local llama-server-compatible endpoint:
+
+```dotenv
+LLM_PROVIDER=llama
+LLM_BASE_URL=http://localhost:8080/v1
+LLM_MODEL=your-local-model-id
+LLM_API_KEY=your-local-key
+```
+
+Example for Mistral:
 
 ```dotenv
 LLM_PROVIDER=mistral
 LLM_BASE_URL=https://api.mistral.ai/v1
-LLM_MODEL=your-vision-capable-model-id
+LLM_MODEL=your-model-id
 MISTRAL_API_KEY=your-api-key
 ```
 
-`LLM_API_KEY` is also accepted instead of `MISTRAL_API_KEY`. The model must support structured JSON outputs;
-the full pipeline also requires vision input. Use `--skip-vision` if your chosen model is text-only. Mistral
-requests send article text and images to Mistral's API; the default local llama-server keeps them on your machine.
+`LLM_API_KEY` can be used instead of `MISTRAL_API_KEY`. The model must support structured JSON outputs; the
+full pipeline also requires vision input. Use `--skip-vision` for a text-only model. Hosted providers receive
+the article text and images sent in requests; a local endpoint keeps those requests on your machine. Other
+OpenAI-compatible services may require a provider adapter. Do not commit `.env` or credentials.
 
-No other accounts are needed: Europe PMC search and the PMC Cloud bucket (`pmc-oa-opendata`, read over HTTPS)
-are anonymous.
+## Pipeline
 
-## Run
+Each stage reads eligible rows from the state database and writes the next status, or records a rejection or
+error. This makes stages resumable after interruption.
 
-Pilot (50 articles, all tasks):
+| Stage | What it does |
+|---|---|
+| `search` | Finds candidate articles through Europe PMC and inserts new PMCID records as `found` |
+| `fetch` | Retrieves PMC metadata and JATS XML; checks versions, retraction, licenses, and possible preprints |
+| `parse` | Extracts publication dates, article sentences, figures, and captions; applies cutoff and animal-study exclusions |
+| `prefilter` | Applies deterministic caption rules and derives modality, region, plane, sequence, and annotation labels |
+| `download` | Downloads media, converts images to PNG, checks size, and removes duplicates |
+| `vision` | Optionally uses an LLM to classify image type, quality, panels, markers, and burned-in text |
+| `link` | Uses an LLM to propose figure/sentence links, diagnoses, and history, then verifies them against the XML |
+| `generate` | Validates LLM-proposed MCQ distractor candidates and records their source |
+| `export` | Assembles tasks and writes the self-contained dataset folder |
 
-```bash
-uv run pmcr run --limit 50
-```
+`pmcr run` executes the pipeline and then exports. It skips `link` or `generate` when the selected tasks and
+distractor mode do not need them. Long-running stages display per-stage progress bars; there is no single
+overall pipeline percentage.
 
-Only some tasks (only the stages they need run; e.g. `modality_region` needs no `link`/`generate`):
-
-```bash
-uv run pmcr run --limit 50 --tasks mcq_diagnosis
-```
-
-Stage by stage (each is resumable; re-running continues where it stopped):
-
-```bash
-uv run pmcr search --limit 1500   # Europe PMC: OA case reports, date window, CT/MRI/X-ray terms
-uv run pmcr fetch                 # PMC metadata + JATS XML; license, retraction, preprint checks
-uv run pmcr parse                 # dates (cutoff), figures; skips veterinary/animal cases
-uv run pmcr prefilter             # caption rules: CT/MRI/X-ray only, no histology/photos/charts/reused figures
-uv run pmcr download              # images -> PNG, size check, dedupe
-uv run pmcr vision                # LLM image check (--skip-vision to rely on caption rules)
-uv run pmcr link                  # LLM links figures <-> sentences, picks verbatim diagnosis/history
-uv run pmcr generate              # LLM distractor candidates
-uv run pmcr export --out datasets/pilot
-uv run pmcr verify datasets/pilot
-uv run pmcr stats                 # funnel: how many rows each stage kept/rejected and why
-uv run pmcr retry                 # re-queue rows that failed with an error
-```
-
-Export options: `--tasks`, `--limit N` (seeded subset), `--seed`, `--distractors llm|papers|mixed`,
-`--status auto,accepted`.
-
-Spot-check (decisions go to `work/reviews.jsonl`; rejected items are left out of the next export):
+For manual control, the stages are also available as separate commands:
 
 ```bash
-uv sync --group review
-uv run pmcr review datasets/pilot --sample 100
+uv run pmcr search --limit 100
+uv run pmcr fetch
+uv run pmcr parse
+uv run pmcr prefilter
+uv run pmcr download
+uv run pmcr vision
+uv run pmcr link
+uv run pmcr generate
+uv run pmcr export --out datasets/example
+uv run pmcr verify datasets/example
 ```
 
-## Output
+Use `uv run pmcr <command> --help` for stage-specific options.
 
-```
+## Tasks and output
+
+Available task types are:
+
+- **`modality_region`** — fixed-option questions about modality, body region, plane, and MRI sequence when
+  those labels are available
+- **`mcq_diagnosis`** — image-to-diagnosis multiple-choice questions with five options
+- **`vignette`** — patient history plus image to diagnosis, with open and/or multiple-choice variants
+- **`open_findings`** — “describe the findings” prompts with caption, key-finding, and describing-sentence
+  references
+
+Diagnosis answers, references, histories, and diagnosis phrases are derived from verbatim article text.
+Modality, region, plane, and MRI sequence labels come from deterministic caption rules. Only explicitly tagged
+distractors may be LLM-written. Paper-derived distractors are region-matched when region information is
+available, and answer positions and option casing are normalized to reduce accidental cues.
+
+An export has this structure:
+
+```text
 datasets/<name>/
-  items.jsonl          one item per figure, with every task variant and the verbatim source text
+  items.jsonl          # one record per exported figure, including source text and task variants
   tasks/
-    modality_region.jsonl   MCQ: modality / body region / plane / MRI sequence (fixed option sets)
-    mcq_diagnosis.jsonl     image -> diagnosis A–E (answer = authors' diagnosis phrase; all options share one casing style)
-    vignette.jsonl          history + image -> diagnosis (MCQ and open variants)
-    open_findings.jsonl     "describe the findings" + reference (caption, key findings, describing sentences)
-  images/              PNGs
-  manifest.csv         pmcid, version, fig_id, license, date, DOI, sha256 — enough to rebuild the set
-  datacard.md          counts, licenses, months, review stats, filter funnel, provenance
-  provenance.json
+    modality_region.jsonl
+    mcq_diagnosis.jsonl
+    vignette.jsonl
+    open_findings.jsonl
+  images/              # exported PNG figures
+  manifest.csv         # source identifiers, licenses, dates, DOIs, and image hashes
+  datacard.md          # counts, licenses, dates, review statistics, and filter funnel
+  provenance.json      # cutoff, provider/model, prompts, seed, and build metadata
 ```
 
-Task row example (`tasks/mcq_diagnosis.jsonl`):
+JSONL files contain one JSON object per line. Task files are written only for tasks with exported rows. The
+folder is intended to be portable: an evaluation harness can consume the images and JSONL files without the
+intermediate `work/` directory.
 
-```json
-{"id": "pmcr-PMC13718293-fig0003#dx", "task": "mcq_diagnosis", "image": "images/PMC13718293_fig0003.png",
- "question": "What is the most likely diagnosis based on this image?",
- "options": {"A": "…", "B": "cuboid stress fracture", "C": "…", "D": "…", "E": "…"},
- "answer": "cuboid stress fracture", "answer_idx": "B",
- "option_sources": {"A": "llm", "B": "answer", "C": "papers", "D": "llm", "E": "papers"},
- "meta": {"pmcid": "PMC13718293", "license": "CC BY", "first_public": "2026-10-23", "modality": "MRI", "…": "…"}}
+`export` supports `--tasks`, `--limit N` (a seeded subset of exported items), `--seed`,
+`--distractors llm|papers|mixed`, and `--status auto,accepted`. This export `--limit` is different from
+`run --limit`, which controls new search candidates.
+
+## State, verification, and review
+
+Intermediate data is stored separately from the final export:
+
+```text
+work/
+  state.db             # SQLite article/figure statuses and metadata
+  xml/                 # cached JATS article XML
+  media/               # original downloaded media
+  images/              # normalized working PNGs
+  reviews.jsonl        # manual review decisions
 ```
 
-## Contamination safeguards
+A plain `pmcr run` writes the final export at the end. If it stops earlier, rerunning resumes from `state.db`.
+Use a different `--work` directory for an independent build.
 
-- `first_public` = earliest of the JATS publication dates, Europe PMC first-publication / e-publication /
-  first-index dates and any same-title preprint. Partial dates count through their latest possible day.
-- Captions that say *reproduced / adapted from / courtesy / with permission*, or that cite a reference, are dropped.
-- Exact and perceptual-hash duplicates are dropped.
-- Retracted articles and disallowed licenses are skipped.
-
-## Known limitations
-
-- Captions describe the main finding only; open-ended judges should score key findings, not completeness.
-- Arrows and markers in many case-report figures hint at the location. Items carry `has_annotations` so
-  results can be reported both ways.
-- Compound figures are kept whole.
-- Body regions are coarse (10 classes), so a distractor from another paper can be region-matched but still
-  clinically far (an occult breast cancer with neck nodes next to a jaw cyst).
-- Sometimes the diagnosis is the primary disease rather than what the image shows (ovarian carcinoma on a
-  cardiac MRI of its metastasis); the answer can then stand out from same-region distractors.
-- Case reports are often rare diseases; the vignette variant adds the clinical history.
-- By default, the vision filter and link step use Qwen3.6, which is also an evaluated model. The configured
-  LLM's role is limited to filtering and selecting text, and every distractor records its source.
-
-## Config
-
-`config/pipeline.yml`: cutoff, search window and terms, licenses, LLM settings per stage, tasks, distractor
-mode, output folder. `.env` overrides `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_MODEL`, and the provider API key
-(`LLM_API_KEY`, `LLAMA_API_KEY`, or `MISTRAL_API_KEY`).
-
-## Tests
+Useful operational commands:
 
 ```bash
+uv run pmcr verify datasets/example  # check cutoff, images, verbatim text, and task provenance
+uv run pmcr stats                    # show the article/figure filtering funnel
+uv run pmcr retry                    # re-queue rows recorded with an error
+uv sync --group review               # install the optional review UI dependency
+uv run pmcr review datasets/example --sample 100
+```
+
+Verification can use cached XML or retrieve source XML when necessary. Review decisions are stored in
+`work/reviews.jsonl`; rejected items are omitted from subsequent exports by default.
+
+## Safeguards and limitations
+
+### Contamination and provenance safeguards
+
+- `first_public` considers JATS dates, Europe PMC dates, and same-title preprints. Partial month/year dates
+  are represented by their latest possible day when comparing dates.
+- Retracted articles and licenses outside the configured allowlist are skipped.
+- Captions indicating reproduced/adapted/courtesy/permission material or citation references are filtered.
+- Exact and configurable perceptual-hash duplicates are removed.
+- LLM-selected text is checked against the source XML; invalid links or non-verbatim phrases are discarded.
+- Diagnosis phrases are trimmed deterministically while remaining verbatim; hedged diagnoses are flagged
+  `uncertain` and omitted from MCQ and vignette tasks.
+- The vision filter does not reject an item merely because the model disagrees with the caption about CT versus
+  MRI versus X-ray, reducing modality-classification selection bias.
+- Exported provenance records the provider, model, prompt versions, seed, and source identifiers.
+
+### Known limitations
+
+- Captions often describe the main finding only; open-ended evaluation should not assume complete findings.
+- Arrows and markers can reveal the location of a finding. Items carry `has_annotations` so results can be
+  reported with and without them.
+- Compound figures are kept whole.
+- Body-region labels are coarse, so region-matched distractors can still be clinically distant.
+- A report's primary diagnosis may not be the finding visible in a particular image.
+- Case reports often concern rare diseases, which can make diagnosis tasks unrepresentative of routine practice.
+- LLM-assisted filtering and linking can introduce selection or extraction bias. Spot-check a sample and record
+  the provider/model used; hosted providers also receive the data sent in requests.
+
+## Development
+
+```bash
+uv sync --group dev
 uv run pytest
 ```
 
-Fixtures in `tests/fixtures/` are CC BY articles from PMC (Radiology Case Reports, Frontiers in Surgery,
-Reports (MDPI), Cureus).
+The test fixtures are PMC articles included for parser and task-testing purposes. Check their source notices
+and licenses before reusing them outside the test suite.
