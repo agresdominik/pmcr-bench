@@ -1,0 +1,61 @@
+# pmcr pipeline configuration. Env vars (.env) override the llm.* connection fields.
+
+# Items must be first public on or after this date (newest evaluated model: OctoMed-4B, 2026-05-15).
+cutoff: 2026-06-01
+# Search window on Europe PMC FIRST_PDATE. Defaults: start = cutoff, end = today.
+window_start: null
+window_end: null
+
+search:
+  pub_types: ["Case Reports"]
+  # Title/abstract terms (Europe PMC TITLE_ABS). MeSH is added too, but recent papers rarely have MeSH yet.
+  text_terms:
+    - '"computed tomography"'
+    - '"CT scan"'
+    - '"CT"'
+    - '"magnetic resonance"'
+    - '"MRI"'
+    - 'radiograph*'
+    - '"x-ray"'
+  mesh_terms:
+    - "Tomography, X-Ray Computed"
+    - "Magnetic Resonance Imaging"
+    - "Radiography"
+  journals: []          # optional allowlist of journal titles, e.g. ["Radiology Case Reports"]
+  extra_query: null     # optional raw Europe PMC clause, ANDed to the query
+  page_size: 1000
+  preprint_check: true  # look for an earlier preprint of the same title on Europe PMC
+
+# Allowed license_code values from the PMC metadata JSON (case-insensitive).
+licenses: ["CC0", "CC BY", "CC BY-SA", "CC BY-ND", "CC BY-NC", "CC BY-NC-SA", "CC BY-NC-ND"]
+
+min_image_side: 256     # px; smaller figures are dropped
+phash_max_distance: 0   # near-duplicate threshold (0 = identical perceptual hash only)
+http_concurrency: 6
+
+llm:
+  provider: llama       # llama | mistral (env: LLM_PROVIDER)
+  base_url: http://localhost:8080/v1
+  model: qwen3.6-35b-a3b
+  timeout_s: 900        # first request after llama-server idle-unload reloads the model
+  # Images are downscaled before the vision filter (it only decides CT/MRI/X-ray vs photo/histology/chart).
+  # Qwen3.6 uses ~1 token per 32x32 px: 512 px is ~150-260 image tokens. With the projector on the CPU
+  # (--no-mmproj-offload) encoding costs ~0.1 s per token (measured 2026-11-29, GPU text model); 768 px took 30-80 s.
+  image_max_side: 512
+  seed: 42
+  vision:      {max_tokens: 300,  temperature: 0.0, thinking: false, enabled: true}  # enabled: false = trust caption rules
+  link:        {max_tokens: 4000, temperature: 0.0, thinking: false}
+  distractors: {max_tokens: 400,  temperature: 0.0, thinking: false}
+
+# Task types to build. Export can select a subset again.
+tasks: [modality_region, mcq_diagnosis, vignette, open_findings]
+distractors: mixed      # llm | papers | mixed  (mixed = 2 LLM + 2 from other papers)
+seed: 42
+
+work_dir: work          # state.db, cached XML/media/images, reviews
+out_dir: null           # default: datasets/pmcr-<cutoff>-<build date>
+
+# Veterinary / animal case reports are skipped (regexes, case-insensitive). Defaults live in config.py.
+# exclude:
+#   journal_patterns: ["veterin", "\\banimal"]
+#   title_patterns: ["\\b(?:feline|equine|bovine)\\b", "\\bin\\s+(?:a|an|two)\\s+(?:dogs?|cats?|horses?)\\b"]
